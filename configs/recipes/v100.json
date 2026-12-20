@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "model_config": "pi05_libero_plus_lora",
+  "train_seeds": [42, 43, 44],
+  "batch_size": 2,
+  "fsdp_devices": 2,
+  "action_horizon": 10,
+  "action_dim": 32,
+  "ema_decay": null,
+  "initialization": "official_pi05_libero",
+  "resume": false,
+  "baseline_lr": {"peak_lr": 0.00005, "decay_lr": 0.000005, "warmup_steps": 1000, "decay_steps": 30000},
+  "recipes": {
+    "v100-5demo-5k-lr1": {"demo_budget": 5, "steps": 5000, "lr_multiplier": 1.0},
+    "v100-5demo-5k-lr02": {"demo_budget": 5, "steps": 5000, "lr_multiplier": 0.2}
+  },
+  "evaluation": {
+    "shifted_seeds": [23, 31, 47, 59],
+    "clean_seeds": [7, 17],
+    "clean_suites": ["libero_spatial", "libero_10", "libero_goal", "libero_object"],
+    "trials_per_task": 1,
+    "initial_state_index": 0,
+    "replan_steps": 5,
+    "resize_size": 224,
+    "num_steps_wait": 10
+  }
+}

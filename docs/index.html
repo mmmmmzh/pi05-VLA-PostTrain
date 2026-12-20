@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>pi05-VLA-PostTrain · Few-Shot CFM Post-Training & Closed-Loop Replanning</title>
+<style>
+  :root {
+    --bg: #f7f9f8;
+    --surface: #ffffff;
+    --ink: #142628;
+    --muted: #526568;
+    --blue: #1d5b8c;
+    --blue-soft: #e8f2fa;
+    --teal: #0f766e;
+    --border: #d8e2df;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--ink);
+    line-height: 1.6;
+  }
+  .wrap { max-width: 1120px; margin: 0 auto; padding: 36px 22px 72px; }
+  .hero {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 18px;
+    padding: 36px 36px 28px;
+    box-shadow: 0 8px 30px rgba(15, 42, 44, 0.05);
+  }
+  .eyebrow {
+    display: inline-block;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--blue);
+    background: var(--blue-soft);
+    padding: 5px 12px;
+    border-radius: 999px;
+  }
+  h1 { margin: 14px 0 8px; font-size: 32px; line-height: 1.22; }
+  .sub { color: var(--muted); font-size: 16px; margin: 0 0 20px; max-width: 860px; }
+  .links { display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 24px; }
+  .btn {
+    display: inline-block;
+    text-decoration: none;
+    font-weight: 600;
+    font-size: 14px;
+    padding: 9px 16px;
+    border-radius: 10px;
+    border: 1px solid var(--border);
+    color: var(--ink);
+    background: var(--surface);
+  }
+  .btn.primary { background: var(--blue); color: #fff; border-color: var(--blue); }
+  .kpis {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 14px;
+  }
+  .kpi {
+    background: #f9fbfa;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px 18px;
+  }
+  .kpi .val { font-size: 26px; font-weight: 800; color: var(--blue); line-height: 1.15; }
+  .kpi .lbl { font-size: 13px; color: var(--muted); margin-top: 4px; }
+  section { margin-top: 34px; }
+  h2 { font-size: 22px; margin: 0 0 12px; }
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 22px;
+    margin-bottom: 18px;
+  }
+  .card img { width: 100%; border-radius: 10px; display: block; border: 1px solid #e6ecea; }
+  .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+  .tab {
+    cursor: pointer;
+    border: 1px solid var(--border);
+    background: #f4f7f6;
+    color: var(--ink);
+    font-weight: 600;
+    font-size: 13px;
+    padding: 8px 14px;
+    border-radius: 999px;
+  }
+  .tab.active { background: var(--blue); color: #fff; border-color: var(--blue); }
+  video { width: 100%; border-radius: 12px; background: #0f172a; display: block; }
+  .caption { margin-top: 12px; font-size: 14px; color: var(--muted); }
+  footer { margin-top: 42px; text-align: center; color: var(--muted); font-size: 13px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="hero">
+    <span class="eyebrow">π0.5 · Conditional Flow Matching · LIBERO-Long</span>
+    <h1>pi05-VLA-PostTrain</h1>
+    <p class="sub">
+      Few-shot conditional flow-matching post-training and closed-loop replanning frequency optimization
+      for long-horizon robotic manipulation on LIBERO-Long.
+    </p>
+    <div class="links">
+      <a class="btn primary" href="https://github.com/mmmmmzh/pi05-VLA-PostTrain">GitHub Repository</a>
+      <a class="btn" href="#demos">Interactive Video Demos</a>
+      <a class="btn" href="#results">Quantitative Figures</a>
+    </div>
+    <div class="kpis">
+      <div class="kpi"><div class="val">66% → 82%</div><div class="lbl">Dual-Moka success (50 inits, 3-seed mean)</div></div>
+      <div class="kpi"><div class="val">94.2%</div><div class="lbl">LIBERO-Long 10-task mean (500 rollouts/seed)</div></div>
+      <div class="kpi"><div class="val">+4.6 pp</div><div class="lbl">Replan 2 → 5 steps on fixed weights (87.6% → 92.2%)</div></div>
+      <div class="kpi"><div class="val">149 → 56</div><div class="lbl">Avg inference calls/episode (−62.5%)</div></div>
+    </div>
+  </div>
+
+  <section id="demos">
+    <h2>Interactive Synchronized Rollout Demos</h2>
+    <div class="card">
+      <div class="tabs" id="demoTabs"></div>
+      <video id="demoVideo" controls playsinline muted loop preload="metadata"></video>
+      <div class="caption" id="demoCaption"></div>
+    </div>
+  </section>
+
+  <section id="results">
+    <h2>Architecture, Quantitative Results &amp; π1 Frequency Analysis</h2>
+    <div class="card">
+      <img src="figures/fig1_pi05_closedloop_arch.png" alt="π0.5 Post-Training and Closed-Loop Execution Architecture" />
+    </div>
+    <div class="card">
+      <img src="figures/fig2_posttrain_performance.png" alt="Few-Shot Conditional Flow-Matching Post-Training Performance" />
+    </div>
+    <div class="card">
+      <img src="figures/fig3_replanning_interval.png" alt="2-Step vs 5-Step Replanning Interval Trade-Off" />
+    </div>
+    <div class="card">
+      <img src="figures/fig4_pi1_hierarchical_freq.png" alt="Hierarchical Update-Frequency Analysis with π1" />
+    </div>
+  </section>
+
+  <footer>pi05-VLA-PostTrain · Zhehao Mei (Southeast University) · MIT License</footer>
+</div>
+<script>
+  const demos = [
+    {
+      label: "Dual-Camera Input (Front + Wrist)",
+      src: "demos/dual_view_input_demo.mp4",
+      caption: "Synchronized front-view and wrist-view RGB observations on the continuous Dual-Moka pick-and-place task."
+    },
+    {
+      label: "Init #6 · 5-Step PASS vs. 2-Step FAIL",
+      src: "demos/replan_5step_only_success.mp4",
+      caption: "Same frozen π0.5 weights & H = 10 chunk horizon: 5-step execution completes smoothly while 2-step replanning stalls."
+    },
+    {
+      label: "Init #5 · Both PASS (Efficiency Contrast)",
+      src: "demos/replan_both_success.mp4",
+      caption: "Both cadences complete the dual-moka task; 5-step requires less than 40% of the model inference calls."
+    },
+    {
+      label: "Init #0 · 2-Step PASS vs. 5-Step FAIL",
+      src: "demos/replan_2step_only_success.mp4",
+      caption: "Counter-example retained for transparency: 2-step wins 6/50 Dual-Moka inits while losing 14/50 (−8 net)."
+    },
+    {
+      label: "Init #2 · Shared Failure",
+      src: "demos/replan_both_failure.mp4",
+      caption: "Both 5-step and 2-step fail under the same hard initial layout, illustrating limits of replanning cadence alone."
+    }
+  ];
+  const tabsEl = document.getElementById("demoTabs");
+  const vidEl = document.getElementById("demoVideo");
+  const capEl = document.getElementById("demoCaption");
+  function selectDemo(idx) {
+    document.querySelectorAll(".tab").forEach((el, i) => el.classList.toggle("active", i === idx));
+    vidEl.src = demos[idx].src;
+    capEl.textContent = demos[idx].caption;
+    vidEl.load();
+  }
+  demos.forEach((d, idx) => {
+    const b = document.createElement("button");
+    b.className = "tab";
+    b.textContent = d.label;
+    b.onclick = () => selectDemo(idx);
+    tabsEl.appendChild(b);
+  });
+  selectDemo(0);
+</script>
+</body>
+</html>

@@ -1,0 +1,9 @@
+benchmark,stage,seed,successes,episodes,success_rate_pct
+Dual-Moka,Frozen Baseline,frozen,33,50,66.0
+Dual-Moka,CFM Post-Trained,42,41,50,82.0
+Dual-Moka,CFM Post-Trained,43,43,50,86.0
+Dual-Moka,CFM Post-Trained,44,39,50,78.0
+LIBERO-Long (10 tasks),Frozen Baseline,frozen,461,500,92.2
+LIBERO-Long (10 tasks),CFM Post-Trained,42,472,500,94.4
+LIBERO-Long (10 tasks),CFM Post-Trained,43,479,500,95.8
+LIBERO-Long (10 tasks),CFM Post-Trained,44,462,500,92.4

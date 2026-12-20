@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "experiment_history_base": "be636acf4150061d8d9390708ba1efa480e3b637",
+  "openpi": {
+    "repository": "https://github.com/Physical-Intelligence/openpi.git",
+    "base_commit": "15a9616a00943ada6c20a0f158e3adb39df2ccac",
+    "observed_adaptation_commit": "47399f306251b82c184cf8e51938d92583291048",
+    "patch_order": ["patches/openpi_pi05_libero_adaptation.patch", "patches/openpi_jax_cache.patch"],
+    "source_contract": "configs/openpi_source_contract.json"
+  },
+  "lerobot": {"repository": "https://github.com/huggingface/lerobot", "commit": "0cf864870cf29f4738d3ade893e6fd13fbd7cdb5"},
+  "dataset": {"repo_id": "Sylvest/libero_plus_lerobot", "revision": "22c57433fef692b5b9ecc0795344daac7fa867a5", "schema": "v2.1", "video_backend": "pyav"},
+  "libero_plus": {"repository": "https://github.com/sylvestf/LIBERO-plus.git", "commit": "4976dc30028e805ff8094b55501d532c48fec182"},
+  "libero_clean": {"repository": "https://github.com/Lifelong-Robot-Learning/LIBERO.git", "upstream_gitlink": "f78abd68ee283de9f9be3c8f7e2a9ad60246e95c", "runtime_copy_verification": "not_established_by_git_identity"},
+  "official_checkpoint": {"uri": "gs://openpi-assets/checkpoints/pi05_libero", "asset_id": "physical-intelligence/libero", "norm_stats_sha256": "b3a44bb2810436fb62917decaea58bd4d9110255df527dea21e8fd40c960bd84"},
+  "training_scope": {"trainable": 466957072, "frozen": 2936464384, "trainable_groups": ["Gemma LoRA", "SigLIP vision", "non-LLM projections"], "audit_kind": "abstract_parameter_tree_not_checkpoint_delta"},
+  "padding_mask_scope": "episode-end time positions only; all 32 action coordinates remain in compute_loss",
+  "checkpoint": {"format": "JAX Orbax OCDBT", "items": ["params", "train_state", "assets"], "old_h100_resume_compatibility": "unverified"}
+}

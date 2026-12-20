@@ -1,0 +1,5 @@
+metric,libero_long_2vs5_pct_delta,dual_moka_2vs5_pct_delta
+Adjacent Translation Command Delta,17.15,20.42
+Adjacent Rotation Command Delta,25.63,28.37
+Adjacent Gripper Command Delta,21.24,-7.9
+End-Effector Translation Accel,1.37,1.23

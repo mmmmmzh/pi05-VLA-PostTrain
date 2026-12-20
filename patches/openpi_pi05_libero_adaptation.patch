@@ -1,0 +1,661 @@
+diff --git a/scripts/train.py b/scripts/train.py
+index 5d28941..0302301 100644
+--- a/scripts/train.py
++++ b/scripts/train.py
+@@ -138,24 +138,30 @@ def train_step(
+     config: _config.TrainConfig,
+     rng: at.KeyArrayLike,
+     state: training_utils.TrainState,
+-    batch: tuple[_model.Observation, _model.Actions],
++    batch: tuple[_model.Observation, _model.Actions, at.Bool[at.Array, "*b ah"]],
+ ) -> tuple[training_utils.TrainState, dict[str, at.Array]]:
+     model = nnx.merge(state.model_def, state.params)
+     model.train()
+ 
+     @at.typecheck
+     def loss_fn(
+-        model: _model.BaseModel, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions
++        model: _model.BaseModel,
++        rng: at.KeyArrayLike,
++        observation: _model.Observation,
++        actions: _model.Actions,
++        valid_actions: at.Bool[at.Array, "*b ah"],
+     ):
+         chunked_loss = model.compute_loss(rng, observation, actions, train=True)
+-        return jnp.mean(chunked_loss)
++        return training_utils.masked_action_mean(chunked_loss, valid_actions)
+ 
+     train_rng = jax.random.fold_in(rng, state.step)
+-    observation, actions = batch
++    observation, actions, valid_actions = batch
+ 
+     # Filter out frozen params.
+     diff_state = nnx.DiffState(0, config.trainable_filter)
+-    loss, grads = nnx.value_and_grad(loss_fn, argnums=diff_state)(model, train_rng, observation, actions)
++    loss, grads = nnx.value_and_grad(loss_fn, argnums=diff_state)(
++        model, train_rng, observation, actions, valid_actions
++    )
+ 
+     params = state.params.filter(config.trainable_filter)
+     updates, new_opt_state = state.tx.update(grads, state.opt_state, params)
+diff --git a/src/openpi/policies/libero_policy.py b/src/openpi/policies/libero_policy.py
+index fe5aab0..628b76c 100644
+--- a/src/openpi/policies/libero_policy.py
++++ b/src/openpi/policies/libero_policy.py
+@@ -74,6 +74,10 @@ class LiberoInputs(transforms.DataTransformFn):
+         if "actions" in data:
+             inputs["actions"] = data["actions"]
+ 
++        # LeRobot marks future actions that cross an episode boundary as padding.
++        if "action_is_pad" in data:
++            inputs["action_is_pad"] = data["action_is_pad"]
++
+         # Pass the prompt (aka language instruction) to the model.
+         # Keep this for your own dataset (but modify the key if the instruction is not
+         # stored in "prompt"; the output dict always needs to have the key "prompt").
+diff --git a/src/openpi/policies/libero_policy_test.py b/src/openpi/policies/libero_policy_test.py
+new file mode 100644
+index 0000000..c882395
+--- /dev/null
++++ b/src/openpi/policies/libero_policy_test.py
+@@ -0,0 +1,12 @@
++import numpy as np
++
++from openpi.models import model
++from openpi.policies import libero_policy
++
++
++def test_libero_inputs_preserve_action_padding_mask():
++    data = libero_policy.make_libero_example()
++    data["actions"] = np.zeros((10, 7), dtype=np.float32)
++    data["action_is_pad"] = np.asarray([False] * 8 + [True] * 2)
++    transformed = libero_policy.LiberoInputs(model.ModelType.PI05)(data)
++    np.testing.assert_array_equal(transformed["action_is_pad"], data["action_is_pad"])
+diff --git a/src/openpi/training/config.py b/src/openpi/training/config.py
+index 4ca47e1..6c200a0 100644
+--- a/src/openpi/training/config.py
++++ b/src/openpi/training/config.py
+@@ -4,6 +4,7 @@ import abc
+ from collections.abc import Sequence
+ import dataclasses
+ import difflib
++import json
+ import logging
+ import pathlib
+ from typing import Any, Literal, Protocol, TypeAlias
+@@ -90,6 +91,13 @@ class DataConfig:
+     # If true, will use the LeRobot dataset task to define the prompt.
+     prompt_from_task: bool = False
+ 
++    # Optional subset of LeRobot episode indices. None loads the full dataset.
++    episodes: Sequence[int] | None = None
++    # Optional immutable Hugging Face revision for untagged LeRobot datasets.
++    dataset_revision: str | None = None
++    # Optional LeRobot video decoder backend, for example "pyav".
++    video_backend: str | None = None
++
+     # Only used for RLDS data loader (ie currently only used for DROID).
+     rlds_data_dir: str | None = None
+     # Action space for DROID dataset.
+@@ -287,6 +295,14 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
+     """
+ 
+     extra_delta_transform: bool = False
++    image_key: str = "image"
++    wrist_image_key: str = "wrist_image"
++    state_key: str = "state"
++    action_key: str = "actions"
++    episode_indices_path: str | None = None
++    demo_budget: int | None = None
++    dataset_revision: str | None = None
++    video_backend: str | None = None
+ 
+     @override
+     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+@@ -302,10 +318,11 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
+             inputs=[
+                 _transforms.RepackTransform(
+                     {
+-                        "observation/image": "image",
+-                        "observation/wrist_image": "wrist_image",
+-                        "observation/state": "state",
+-                        "actions": "actions",
++                        "observation/image": self.image_key,
++                        "observation/wrist_image": self.wrist_image_key,
++                        "observation/state": self.state_key,
++                        "actions": self.action_key,
++                        "action_is_pad": f"{self.action_key}_is_pad",
+                         "prompt": "prompt",
+                     }
+                 )
+@@ -346,12 +363,28 @@ class LeRobotLiberoDataConfig(DataConfigFactory):
+         # You do not need to change anything here for your own dataset.
+         model_transforms = ModelTransformFactory()(model_config)
+ 
++        episodes = None
++        if self.episode_indices_path is not None:
++            if self.demo_budget is None:
++                raise ValueError("demo_budget is required when episode_indices_path is set")
++            manifest = json.loads(pathlib.Path(self.episode_indices_path).read_text(encoding="utf-8"))
++            try:
++                episodes = tuple(manifest["train_budgets"][str(self.demo_budget)])
++            except KeyError as error:
++                raise ValueError(f"demo budget {self.demo_budget} not found in {self.episode_indices_path}") from error
++        elif self.demo_budget is not None:
++            raise ValueError("episode_indices_path is required when demo_budget is set")
++
+         # We return all data transforms for training and inference. No need to change anything here.
+         return dataclasses.replace(
+             self.create_base_config(assets_dirs, model_config),
+             repack_transforms=repack_transform,
+             data_transforms=data_transforms,
+             model_transforms=model_transforms,
++            action_sequence_keys=(self.action_key,),
++            episodes=episodes,
++            dataset_revision=self.dataset_revision,
++            video_backend=self.video_backend,
+         )
+ 
+ 
+@@ -761,6 +794,89 @@ _CONFIGS = [
+         pytorch_weight_path="/path/to/your/pytorch_weight_path",
+         num_train_steps=30_000,
+     ),
++    TrainConfig(
++        name="pi05_libero_plus_full",
++        model=pi0_config.Pi0Config(pi05=True, action_horizon=10, discrete_state_input=False),
++        data=LeRobotLiberoDataConfig(
++            repo_id="Sylvest/libero_plus_lerobot",
++            dataset_revision="22c57433fef692b5b9ecc0795344daac7fa867a5",
++            video_backend="pyav",
++            assets=AssetsConfig(
++                assets_dir="gs://openpi-assets/checkpoints/pi05_libero/assets",
++                asset_id="physical-intelligence/libero",
++            ),
++            base_config=DataConfig(prompt_from_task=True),
++            image_key="observation.images.front",
++            wrist_image_key="observation.images.wrist",
++            state_key="observation.state",
++            action_key="action",
++            episode_indices_path="../pi05-libero-adaptation/configs/demo_budgets/mix-v1.json",
++            demo_budget=1,
++            extra_delta_transform=False,
++        ),
++        batch_size=1,
++        num_workers=0,
++        lr_schedule=_optimizer.CosineDecaySchedule(
++            warmup_steps=1_000,
++            peak_lr=5e-5,
++            decay_steps=30_000,
++            decay_lr=5e-6,
++        ),
++        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
++        ema_decay=0.999,
++        weight_loader=weight_loaders.CheckpointWeightLoader(
++            "gs://openpi-assets/checkpoints/pi05_libero/params"
++        ),
++        num_train_steps=30_000,
++    ),
++    TrainConfig(
++        name="pi05_libero_plus_lora",
++        model=pi0_config.Pi0Config(
++            pi05=True,
++            action_horizon=10,
++            discrete_state_input=False,
++            paligemma_variant="gemma_2b_lora",
++            action_expert_variant="gemma_300m_lora",
++        ),
++        data=LeRobotLiberoDataConfig(
++            repo_id="Sylvest/libero_plus_lerobot",
++            dataset_revision="22c57433fef692b5b9ecc0795344daac7fa867a5",
++            video_backend="pyav",
++            assets=AssetsConfig(
++                assets_dir="gs://openpi-assets/checkpoints/pi05_libero/assets",
++                asset_id="physical-intelligence/libero",
++            ),
++            base_config=DataConfig(prompt_from_task=True),
++            image_key="observation.images.front",
++            wrist_image_key="observation.images.wrist",
++            state_key="observation.state",
++            action_key="action",
++            episode_indices_path="../pi05-libero-adaptation/configs/demo_budgets/mix-v1.json",
++            demo_budget=1,
++            extra_delta_transform=False,
++        ),
++        batch_size=1,
++        num_workers=0,
++        lr_schedule=_optimizer.CosineDecaySchedule(
++            warmup_steps=1_000,
++            peak_lr=5e-5,
++            decay_steps=30_000,
++            decay_lr=5e-6,
++        ),
++        optimizer=_optimizer.AdamW(clip_gradient_norm=1.0),
++        ema_decay=None,
++        weight_loader=weight_loaders.CheckpointWeightLoader(
++            "gs://openpi-assets/checkpoints/pi05_libero/params"
++        ),
++        freeze_filter=pi0_config.Pi0Config(
++            pi05=True,
++            action_horizon=10,
++            discrete_state_input=False,
++            paligemma_variant="gemma_2b_lora",
++            action_expert_variant="gemma_300m_lora",
++        ).get_freeze_filter(),
++        num_train_steps=30_000,
++    ),
+     #
+     # Fine-tuning Aloha configs.
+     #
+diff --git a/src/openpi/training/config_test.py b/src/openpi/training/config_test.py
+new file mode 100644
+index 0000000..84c3b02
+--- /dev/null
++++ b/src/openpi/training/config_test.py
+@@ -0,0 +1,55 @@
++import json
++from pathlib import Path
++import tempfile
++from unittest import mock
++
++import numpy as np
++
++from openpi.models import pi0_config
++from openpi.training import config
++
++
++def test_libero_plus_config_repack_and_demo_budget():
++    with tempfile.TemporaryDirectory() as directory:
++        manifest_path = Path(directory) / "demo_manifest.json"
++        manifest_path.write_text(json.dumps({"train_budgets": {"1": [3, 9]}}), encoding="utf-8")
++        factory = config.LeRobotLiberoDataConfig(
++            repo_id="test/libero-plus",
++            base_config=config.DataConfig(prompt_from_task=True),
++            image_key="observation.images.front",
++            wrist_image_key="observation.images.wrist",
++            state_key="observation.state",
++            action_key="action",
++            episode_indices_path=str(manifest_path),
++            demo_budget=1,
++        )
++        with mock.patch.object(config.DataConfigFactory, "_load_norm_stats", return_value={}):
++            data_config = factory.create(Path(directory), pi0_config.Pi0Config(pi05=True, action_horizon=10))
++
++    assert data_config.episodes == (3, 9)
++    assert data_config.action_sequence_keys == ("action",)
++    raw = {
++        "observation.images.front": np.zeros((3, 8, 8)),
++        "observation.images.wrist": np.zeros((3, 8, 8)),
++        "observation.state": np.zeros(8),
++        "action": np.zeros((10, 7)),
++        "action_is_pad": np.asarray([False] * 8 + [True] * 2),
++        "prompt": "pick up the bowl",
++    }
++    repacked = data_config.repack_transforms.inputs[0](raw)
++    assert repacked["observation/image"].shape == (3, 8, 8)
++    np.testing.assert_array_equal(repacked["action_is_pad"], raw["action_is_pad"])
++
++
++def test_libero_plus_configs_use_official_checkpoint_and_matching_lora_filter():
++    full = config.get_config("pi05_libero_plus_full")
++    lora = config.get_config("pi05_libero_plus_lora")
++    assert full.model.action_horizon == lora.model.action_horizon == 10
++    assert full.data.repo_id == lora.data.repo_id == "Sylvest/libero_plus_lerobot"
++    assert full.data.dataset_revision == lora.data.dataset_revision == "22c57433fef692b5b9ecc0795344daac7fa867a5"
++    assert full.data.video_backend == lora.data.video_backend == "pyav"
++    assert "pi05_libero/params" in full.weight_loader.params_path
++    assert "pi05_libero/params" in lora.weight_loader.params_path
++    assert "lora" in lora.model.paligemma_variant
++    assert "lora" in lora.model.action_expert_variant
++    assert lora.ema_decay is None
+diff --git a/src/openpi/training/data_loader.py b/src/openpi/training/data_loader.py
+index e2ee7dd..6c6721d 100644
+--- a/src/openpi/training/data_loader.py
++++ b/src/openpi/training/data_loader.py
+@@ -19,6 +19,20 @@ import openpi.transforms as _transforms
+ T_co = TypeVar("T_co", covariant=True)
+ 
+ 
++def _restore_original_episode_index(dataset: typing.Any, episodes: list[int] | None) -> None:
++    """Map sparse original episode ids to local subset boundaries for LeRobot v2.1."""
++    if episodes is None or episodes == list(range(len(episodes))):
++        return
++
++    episode_ids = torch.as_tensor(episodes, dtype=torch.long)
++    expanded_index = {}
++    for key, values in dataset.episode_data_index.items():
++        expanded = torch.empty(max(episodes) + 1, dtype=values.dtype, device=values.device)
++        expanded[episode_ids] = values
++        expanded_index[key] = expanded
++    dataset.episode_data_index = expanded_index
++
++
+ class Dataset(Protocol[T_co]):
+     """Interface for a dataset with random access."""
+ 
+@@ -137,13 +151,28 @@ def create_torch_dataset(
+     if repo_id == "fake":
+         return FakeDataset(model_config, num_samples=1024)
+ 
+-    dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
++    dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id, revision=data_config.dataset_revision)
++    episodes = None if data_config.episodes is None else list(data_config.episodes)
++    if episodes is not None and data_config.dataset_revision is not None:
++        episode_files = [dataset_meta.get_data_file_path(episode) for episode in episodes]
++        episode_files.extend(
++            dataset_meta.get_video_file_path(episode, video_key)
++            for episode in episodes
++            for video_key in dataset_meta.video_keys
++        )
++        missing_files = [path for path in episode_files if not (dataset_meta.root / path).is_file()]
++        if missing_files:
++            dataset_meta.pull_from_repo(allow_patterns=[str(path) for path in missing_files])
+     dataset = lerobot_dataset.LeRobotDataset(
+         data_config.repo_id,
++        episodes=episodes,
+         delta_timestamps={
+             key: [t / dataset_meta.fps for t in range(action_horizon)] for key in data_config.action_sequence_keys
+         },
++        revision=data_config.dataset_revision,
++        video_backend=data_config.video_backend,
+     )
++    _restore_original_episode_index(dataset, episodes)
+ 
+     if data_config.prompt_from_task:
+         dataset = TransformedDataset(dataset, [_transforms.PromptFromLeRobotTask(dataset_meta.tasks)])
+@@ -228,7 +257,7 @@ def create_data_loader(
+     num_batches: int | None = None,
+     skip_norm_stats: bool = False,
+     framework: Literal["jax", "pytorch"] = "jax",
+-) -> DataLoader[tuple[_model.Observation, _model.Actions]]:
++) -> DataLoader:
+     """Create a data loader for training.
+ 
+     Args:
+@@ -281,7 +310,7 @@ def create_torch_data_loader(
+     num_workers: int = 0,
+     seed: int = 0,
+     framework: str = "jax",
+-) -> DataLoader[tuple[_model.Observation, _model.Actions]]:
++) -> DataLoader:
+     """Create a data loader for training.
+ 
+     Args:
+@@ -334,7 +363,7 @@ def create_torch_data_loader(
+         framework=framework,
+     )
+ 
+-    return DataLoaderImpl(data_config, data_loader)
++    return DataLoaderImpl(data_config, data_loader, framework=framework)
+ 
+ 
+ def create_rlds_data_loader(
+@@ -347,7 +376,7 @@ def create_rlds_data_loader(
+     shuffle: bool = False,
+     num_batches: int | None = None,
+     framework: str = "jax",
+-) -> DataLoader[tuple[_model.Observation, _model.Actions]]:
++) -> DataLoader:
+     """Create an RLDS data loader for training.
+ 
+     Note: This data loader requires some extra dependencies -- see examples/droid/README_train.md
+@@ -375,7 +404,7 @@ def create_rlds_data_loader(
+         num_batches=num_batches,
+     )
+ 
+-    return DataLoaderImpl(data_config, data_loader)
++    return DataLoaderImpl(data_config, data_loader, framework=framework)
+ 
+ 
+ class TorchDataLoader:
+@@ -528,13 +557,32 @@ class RLDSDataLoader:
+ 
+ 
+ class DataLoaderImpl(DataLoader):
+-    def __init__(self, data_config: _config.DataConfig, data_loader: TorchDataLoader | RLDSDataLoader):
++    def __init__(
++        self,
++        data_config: _config.DataConfig,
++        data_loader: TorchDataLoader | RLDSDataLoader,
++        *,
++        framework: str = "jax",
++    ):
+         self._data_config = data_config
+         self._data_loader = data_loader
++        self._framework = framework
+ 
+     def data_config(self) -> _config.DataConfig:
+         return self._data_config
+ 
+     def __iter__(self):
+         for batch in self._data_loader:
+-            yield _model.Observation.from_dict(batch), batch["actions"]
++            observation = _model.Observation.from_dict(batch)
++            actions = batch["actions"]
++            if self._framework == "pytorch":
++                yield observation, actions
++                continue
++
++            action_is_pad = batch.get("action_is_pad")
++            valid_actions = (
++                jnp.ones(actions.shape[:-1], dtype=jnp.bool_)
++                if action_is_pad is None
++                else jnp.logical_not(action_is_pad)
++            )
++            yield observation, actions, valid_actions
+diff --git a/src/openpi/training/data_loader_test.py b/src/openpi/training/data_loader_test.py
+index d15a735..ee8bc96 100644
+--- a/src/openpi/training/data_loader_test.py
++++ b/src/openpi/training/data_loader_test.py
+@@ -1,6 +1,10 @@
+ import dataclasses
++from pathlib import Path
++from unittest import mock
+ 
+ import jax
++import numpy as np
++import torch
+ 
+ from openpi.models import pi0_config
+ from openpi.training import config as _config
+@@ -34,6 +38,114 @@ def test_torch_data_loader_infinite():
+         _ = next(data_iter)
+ 
+ 
++def test_create_torch_dataset_passes_episode_subset():
++    data_config = _config.DataConfig(
++        repo_id="test/repo",
++        action_sequence_keys=("action",),
++        episodes=(2, 7),
++        dataset_revision="dataset-commit",
++        video_backend="pyav",
++    )
++    metadata = mock.Mock(fps=20, video_keys=["observation.images.front", "observation.images.wrist"])
++    metadata.root = Path("/definitely/not/a/real/dataset/root")
++    metadata.get_data_file_path.side_effect = lambda episode: Path(f"data/episode_{episode}.parquet")
++    metadata.get_video_file_path.side_effect = (
++        lambda episode, key: Path(f"videos/{key}/episode_{episode}.mp4")
++    )
++    dataset_instance = mock.Mock(
++        episode_data_index={"from": torch.tensor([0, 10]), "to": torch.tensor([10, 20])}
++    )
++    with (
++        mock.patch.object(
++            _data_loader.lerobot_dataset, "LeRobotDatasetMetadata", return_value=metadata
++        ) as metadata_constructor,
++        mock.patch.object(
++            _data_loader.lerobot_dataset, "LeRobotDataset", return_value=dataset_instance
++        ) as dataset_constructor,
++    ):
++        _data_loader.create_torch_dataset(
++            data_config,
++            action_horizon=3,
++            model_config=pi0_config.Pi0Config(action_horizon=3),
++        )
++
++    dataset_constructor.assert_called_once_with(
++        "test/repo",
++        episodes=[2, 7],
++        delta_timestamps={"action": [0.0, 0.05, 0.1]},
++        revision="dataset-commit",
++        video_backend="pyav",
++    )
++    metadata_constructor.assert_called_once_with("test/repo", revision="dataset-commit")
++    metadata.pull_from_repo.assert_called_once_with(
++        allow_patterns=[
++            "data/episode_2.parquet",
++            "data/episode_7.parquet",
++            "videos/observation.images.front/episode_2.mp4",
++            "videos/observation.images.wrist/episode_2.mp4",
++            "videos/observation.images.front/episode_7.mp4",
++            "videos/observation.images.wrist/episode_7.mp4",
++        ]
++    )
++    assert dataset_instance.episode_data_index["from"][2] == 0
++    assert dataset_instance.episode_data_index["from"][7] == 10
++    assert dataset_instance.episode_data_index["to"][2] == 10
++    assert dataset_instance.episode_data_index["to"][7] == 20
++
++
++def test_create_torch_dataset_skips_hub_when_episode_files_are_cached(tmp_path):
++    data_config = _config.DataConfig(
++        repo_id="test/repo",
++        action_sequence_keys=("action",),
++        episodes=(2,),
++        dataset_revision="dataset-commit",
++        video_backend="pyav",
++    )
++    metadata = mock.Mock(fps=20, video_keys=["observation.images.front"])
++    metadata.root = tmp_path
++    metadata.get_data_file_path.return_value = Path("data/episode_2.parquet")
++    metadata.get_video_file_path.return_value = Path("videos/front/episode_2.mp4")
++    for path in (metadata.get_data_file_path.return_value, metadata.get_video_file_path.return_value):
++        (tmp_path / path).parent.mkdir(parents=True, exist_ok=True)
++        (tmp_path / path).touch()
++    dataset_instance = mock.Mock(
++        episode_data_index={"from": torch.tensor([0]), "to": torch.tensor([10])}
++    )
++
++    with (
++        mock.patch.object(_data_loader.lerobot_dataset, "LeRobotDatasetMetadata", return_value=metadata),
++        mock.patch.object(
++            _data_loader.lerobot_dataset, "LeRobotDataset", return_value=dataset_instance
++        ),
++    ):
++        _data_loader.create_torch_dataset(
++            data_config,
++            action_horizon=3,
++            model_config=pi0_config.Pi0Config(action_horizon=3),
++        )
++
++    metadata.pull_from_repo.assert_not_called()
++
++
++def test_data_loader_converts_action_padding_to_valid_mask():
++    config = pi0_config.Pi0Config(action_dim=7, action_horizon=4, max_token_len=48)
++    dataset = _data_loader.FakeDataset(config, 4)
++
++    class PaddedDataset:
++        def __len__(self):
++            return len(dataset)
++
++        def __getitem__(self, index):
++            item = dataset[index]
++            item["action_is_pad"] = np.asarray([False, False, True, True])
++            return item
++
++    loader = _data_loader.TorchDataLoader(PaddedDataset(), local_batch_size=4, num_workers=0)
++    wrapped = _data_loader.DataLoaderImpl(_config.DataConfig(), loader, framework="jax")
++    _, _, valid_actions = next(iter(wrapped))
++    np.testing.assert_array_equal(valid_actions, [[True, True, False, False]] * 4)
++
++
+ def test_torch_data_loader_parallel():
+     config = pi0_config.Pi0Config(action_dim=24, action_horizon=50, max_token_len=48)
+     dataset = _data_loader.FakeDataset(config, 10)
+@@ -58,8 +170,10 @@ def test_with_fake_dataset():
+     for batch in batches:
+         assert all(x.shape[0] == config.batch_size for x in jax.tree.leaves(batch))
+ 
+-    for _, actions in batches:
++    for _, actions, valid_actions in batches:
+         assert actions.shape == (config.batch_size, config.model.action_horizon, config.model.action_dim)
++        assert valid_actions.shape == (config.batch_size, config.model.action_horizon)
++        assert valid_actions.all()
+ 
+ 
+ def test_with_real_dataset():
+@@ -80,5 +194,6 @@ def test_with_real_dataset():
+ 
+     assert len(batches) == 2
+ 
+-    for _, actions in batches:
++    for _, actions, valid_actions in batches:
+         assert actions.shape == (config.batch_size, config.model.action_horizon, config.model.action_dim)
++        assert valid_actions.shape == (config.batch_size, config.model.action_horizon)
+diff --git a/src/openpi/training/utils.py b/src/openpi/training/utils.py
+index fe7f94d..8a019c1 100644
+--- a/src/openpi/training/utils.py
++++ b/src/openpi/training/utils.py
+@@ -4,6 +4,7 @@ from typing import Any
+ from flax import nnx
+ from flax import struct
+ import jax
++import jax.numpy as jnp
+ import optax
+ 
+ from openpi.models import model as _model
+@@ -36,3 +37,14 @@ def tree_to_info(tree: at.PyTree, interp_func: Callable[[Any], str] = str) -> st
+ def array_tree_to_info(tree: at.PyTree) -> str:
+     """Converts a PyTree of arrays into a human-readable string for logging."""
+     return tree_to_info(tree, lambda x: f"{x.shape}@{x.dtype}")
++
++
++def masked_action_mean(
++    values: at.Float[at.Array, "*b ah"], valid_actions: at.Bool[at.Array, "*b ah"]
++) -> at.Float[at.Array, ""]:
++    """Average per-action values without learning from episode-end padding."""
++    if values.shape != valid_actions.shape:
++        raise ValueError(f"loss and action mask shapes differ: {values.shape} != {valid_actions.shape}")
++    weights = valid_actions.astype(values.dtype)
++    denominator = jnp.maximum(jnp.sum(weights), jnp.asarray(1, dtype=values.dtype))
++    return jnp.sum(values * weights) / denominator
+diff --git a/src/openpi/training/utils_test.py b/src/openpi/training/utils_test.py
+new file mode 100644
+index 0000000..db6a2eb
+--- /dev/null
++++ b/src/openpi/training/utils_test.py
+@@ -0,0 +1,33 @@
++import jax
++import jax.numpy as jnp
++import numpy as np
++
++from openpi.training import utils
++
++
++def test_masked_action_mean_matches_mean_when_all_valid():
++    values = jnp.asarray([[1.0, 2.0], [3.0, 4.0]])
++    mask = jnp.ones_like(values, dtype=jnp.bool_)
++    np.testing.assert_allclose(utils.masked_action_mean(values, mask), jnp.mean(values))
++
++
++def test_masked_action_mean_ignores_padding_values_and_gradients():
++    mask = jnp.asarray([[True, True, False, False]])
++
++    def loss_fn(values):
++        return utils.masked_action_mean(values, mask)
++
++    values = jnp.asarray([[1.0, 3.0, 1000.0, -1000.0]])
++    np.testing.assert_allclose(loss_fn(values), 2.0)
++    np.testing.assert_allclose(jax.grad(loss_fn)(values), [[0.5, 0.5, 0.0, 0.0]])
++
++
++def test_masked_action_mean_rejects_shape_mismatch():
++    values = jnp.ones((2, 3))
++    mask = jnp.ones((2, 2), dtype=jnp.bool_)
++    try:
++        utils.masked_action_mean(values, mask)
++    except ValueError as error:
++        assert "shapes differ" in str(error)
++    else:
++        raise AssertionError("expected ValueError")
